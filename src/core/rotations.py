@@ -138,3 +138,106 @@ class AxisAngle:
 
     def __repr__(self) -> str:
         return f"AxisAngle(axis={self.axis.tolist()}, angle={self.angle})"
+
+
+class Quaternion:
+    """Unit quaternion representation of a rotation (w, x, y, z)."""
+
+    def __init__(
+        self,
+        components: Sequence[float],
+        dtype: np.dtype = np.float64,
+        normalize: bool = True,
+    ) -> None:
+        """
+        Parameters
+        ----------
+        components :
+            Quaternion as [w, x, y, z].
+        dtype :
+            Data type for the quaternion array.
+        normalize :
+            If True (default), scale to unit length. Use False for pure
+            vector quaternions in the sandwich product.
+        """
+        q = np.asarray(components, dtype=dtype)
+        if q.shape != (4,):
+            raise ValueError("components must be [w, x, y, z]")
+
+        if normalize:
+            norm = np.linalg.norm(q)
+            if norm == 0:
+                raise ValueError("quaternion must be non-zero")
+            q = q / norm
+
+        self.q = q
+
+    @classmethod
+    def from_axis_angle(
+        cls,
+        axis: Sequence[float],
+        angle: float,
+        degrees: bool = False,
+        dtype: np.dtype = np.float64,
+    ) -> Quaternion:
+        """Build a quaternion from an axis-angle rotation."""
+        aa = AxisAngle(axis, angle, degrees=degrees, dtype=dtype)
+        half = aa.angle / 2
+        w = np.cos(half)
+        xyz = np.sin(half) * aa.axis
+        return cls(np.concatenate(([w], xyz)), dtype=dtype)
+
+    def to_matrix(self) -> np.ndarray:
+        """Return the 3x3 rotation matrix."""
+        w, x, y, z = self.q
+        dtype = self.q.dtype
+
+        xx, yy, zz = x * x, y * y, z * z
+        xy, xz, yz = x * y, x * z, y * z
+        wx, wy, wz = w * x, w * y, w * z
+
+        return np.array(
+            [
+                [1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy)],
+                [2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx)],
+                [2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy)],
+            ],
+            dtype=dtype,
+        )
+
+    def conjugate(self) -> Quaternion:
+        """Return the conjugate (w, -x, -y, -z)."""
+        w, x, y, z = self.q
+        return Quaternion([w, -x, -y, -z], dtype=self.q.dtype, normalize=False)
+
+    def inverse(self) -> Quaternion:
+        """Return the inverse q* / |q|^2 (equals conjugate for unit quaternions)."""
+        w, x, y, z = self.q
+        n2 = w * w + x * x + y * y + z * z
+        return Quaternion(
+            [w / n2, -x / n2, -y / n2, -z / n2],
+            dtype=self.q.dtype,
+            normalize=False,
+        )
+
+    def __mul__(self, other: Quaternion) -> Quaternion:
+        """Hamilton product; applies other first, then self."""
+        if not isinstance(other, Quaternion):
+            return NotImplemented
+        w1, x1, y1, z1 = self.q
+        w2, x2, y2, z2 = other.q
+        return Quaternion(
+            [
+                w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+                w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            ],
+            dtype=self.q.dtype,
+            normalize=False,
+        )
+
+    def __repr__(self) -> str:
+        w, x, y, z = self.q
+        return f"Quaternion([{w}, {x}, {y}, {z}])"
+
