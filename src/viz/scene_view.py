@@ -7,6 +7,8 @@ import open3d as o3d
 import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 
+from viz.camera_controls import CameraControls
+
 GRID_NAME = "grid"
 
 
@@ -94,12 +96,11 @@ class SceneView:
         self.widget.scene.show_geometry(GRID_NAME, False)
 
         bounds = axes.get_axis_aligned_bounding_box()
-        self.widget.setup_camera(60.0, bounds, bounds.get_center())
-        self.widget.look_at(
-            bounds.get_center(),
-            bounds.get_center() + [1.5, 1.2, 1.5],
-            [0.0, 0.0, 1.0],
-        )
+        center = bounds.get_center()
+        self.widget.setup_camera(60.0, bounds, center)
+        self.widget.look_at(center, center + [1.5, 1.2, 1.5], [0.0, 0.0, 1.0])
+        self.widget.center_of_rotation = center
+        self.camera_controls = CameraControls(self.widget)
 
     @property
     def scene(self) -> rendering.Open3DScene:
