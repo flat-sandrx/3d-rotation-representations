@@ -82,6 +82,80 @@ class EulerAngle:
             R = rotation_matrix_nd(self.angles[axis], axis, dtype=dtype) @ R
         return R
 
+    def to_quaternion(self) -> Quaternion:
+        """Convert to a quaternion by composing axis rotations in order."""
+        dtype = self.angles.dtype
+        q = Quaternion([1.0, 0.0, 0.0, 0.0], dtype=dtype)
+        for axis_char in self.order:
+            axis = np.zeros(3, dtype=dtype)
+            axis[AXIS[axis_char]] = 1.0
+            q = Quaternion.from_axis_angle(axis, float(self.angles[AXIS[axis_char]]), dtype=dtype) * q
+        return q
+
+    def to_axis_angle(self) -> AxisAngle:
+        """Convert to axis-angle via quaternion."""
+        return self.to_quaternion().to_axis_angle()
+
+    @classmethod
+    def from_quaternion(
+        cls,
+        quaternion: Quaternion,
+        order: str = "zyx",
+        degrees: bool = False,
+        dtype: np.dtype = np.float64,
+    ) -> EulerAngle:
+        """
+        Convert from a quaternion.
+
+        Parameters
+        ----------
+        quaternion :
+            Source rotation.
+        order :
+            Apply sequence matching to_matrix (e.g. "xyz" -> R = Rz @ Ry @ Rx).
+        degrees :
+            If True, store angles in degrees.
+        dtype :
+            Data type for the angles array.
+        """
+        order = order.lower()
+        if len(order) != 3 or any(c not in AXIS for c in order) or len(set(order)) != 3:
+            raise ValueError("order must be a permutation of 'x', 'y', 'z'")
+
+        R = quaternion.to_matrix().astype(dtype, copy=False)
+        # Odd perms of xyz -> even via R.T, reversed axes, negated angles.
+        if order in ("xyz", "yzx", "zxy"):
+            i, j, k = (AXIS[c] for c in order)
+            s = 1.0
+        else:
+            R = R.T
+            i, j, k = (AXIS[c] for c in order[::-1])
+            s = -1.0
+
+        cy = np.hypot(R[i, i], R[j, i])
+        a0 = np.arctan2(R[k, j], R[k, k]) if cy > 1e-6 else np.arctan2(-R[j, k], R[j, j])
+        a1 = np.arctan2(-R[k, i], cy)
+        a2 = np.arctan2(R[j, i], R[i, i]) if cy > 1e-6 else 0.0
+
+        angles = np.zeros(3, dtype=dtype)
+        angles[[i, j, k]] = s * np.array([a0, a1, a2], dtype=dtype)
+        if degrees:
+            angles = np.degrees(angles)
+        return cls(angles, order=order, degrees=degrees, dtype=dtype)
+
+    @classmethod
+    def from_axis_angle(
+        cls,
+        axis_angle: AxisAngle,
+        order: str = "zyx",
+        degrees: bool = False,
+        dtype: np.dtype = np.float64,
+    ) -> EulerAngle:
+        """Convert from axis-angle via quaternion."""
+        return cls.from_quaternion(
+            axis_angle.to_quaternion(), order=order, degrees=degrees, dtype=dtype
+        )
+
     def __repr__(self) -> str:
         x, y, z = self.angles
         return f"EulerAngle([{x}, {y}, {z}], order={self.order!r})"
@@ -136,6 +210,49 @@ class AxisAngle:
         s = np.sin(self.angle)
         return np.eye(3, dtype=self.axis.dtype) + s * K + (1.0 - c) * (K @ K)
 
+    def to_quaternion(self) -> Quaternion:
+        """Convert to a unit quaternion."""
+        return Quaternion.from_axis_angle(
+            self.axis, float(self.angle), degrees=False, dtype=self.axis.dtype
+        )
+
+    def to_euler(self, order: str = "zyx", degrees: bool = False) -> EulerAngle:
+        """Convert to Euler angles via quaternion."""
+        return EulerAngle.from_quaternion(
+            self.to_quaternion(), order=order, degrees=degrees, dtype=self.axis.dtype
+        )
+
+    @classmethod
+    def from_quaternion(
+        cls,
+        quaternion: Quaternion,
+        degrees: bool = False,
+        dtype: np.dtype = np.float64,
+    ) -> AxisAngle:
+        """Convert from a unit quaternion."""
+        w, x, y, z = Quaternion(quaternion.q, dtype=dtype).q
+        half = np.arccos(np.clip(w, -1.0, 1.0))
+        angle = 2.0 * half
+        s = np.sin(half)
+        if s < 1e-12:
+            axis = np.array([0.0, 0.0, 1.0], dtype=dtype)
+            angle = 0.0
+        else:
+            axis = np.array([x, y, z], dtype=dtype) / s
+        if degrees:
+            return cls(axis, float(np.degrees(angle)), degrees=True, dtype=dtype)
+        return cls(axis, float(angle), degrees=False, dtype=dtype)
+
+    @classmethod
+    def from_euler(
+        cls,
+        euler: EulerAngle,
+        degrees: bool = False,
+        dtype: np.dtype = np.float64,
+    ) -> AxisAngle:
+        """Convert from Euler angles via quaternion."""
+        return cls.from_quaternion(euler.to_quaternion(), degrees=degrees, dtype=dtype)
+
     def __repr__(self) -> str:
         return f"AxisAngle(axis={self.axis.tolist()}, angle={self.angle})"
 
@@ -172,21 +289,6 @@ class Quaternion:
 
         self.q = q
 
-    @classmethod
-    def from_axis_angle(
-        cls,
-        axis: Sequence[float],
-        angle: float,
-        degrees: bool = False,
-        dtype: np.dtype = np.float64,
-    ) -> Quaternion:
-        """Build a quaternion from an axis-angle rotation."""
-        aa = AxisAngle(axis, angle, degrees=degrees, dtype=dtype)
-        half = aa.angle / 2
-        w = np.cos(half)
-        xyz = np.sin(half) * aa.axis
-        return cls(np.concatenate(([w], xyz)), dtype=dtype)
-
     def to_matrix(self) -> np.ndarray:
         """Return the 3x3 rotation matrix."""
         w, x, y, z = self.q
@@ -204,6 +306,14 @@ class Quaternion:
             ],
             dtype=dtype,
         )
+
+    def to_axis_angle(self, degrees: bool = False) -> AxisAngle:
+        """Convert to axis-angle."""
+        return AxisAngle.from_quaternion(self, degrees=degrees, dtype=self.q.dtype)
+
+    def to_euler(self, order: str = "zyx", degrees: bool = False) -> EulerAngle:
+        """Convert to Euler angles."""
+        return EulerAngle.from_quaternion(self, order=order, degrees=degrees, dtype=self.q.dtype)
 
     def conjugate(self) -> Quaternion:
         """Return the conjugate (w, -x, -y, -z)."""
@@ -237,7 +347,27 @@ class Quaternion:
             normalize=False,
         )
 
+    @classmethod
+    def from_axis_angle(
+        cls,
+        axis: Sequence[float],
+        angle: float,
+        degrees: bool = False,
+        dtype: np.dtype = np.float64,
+    ) -> Quaternion:
+        """Build a quaternion from an axis-angle rotation."""
+        aa = AxisAngle(axis, angle, degrees=degrees, dtype=dtype)
+        half = aa.angle / 2
+        w = np.cos(half)
+        xyz = np.sin(half) * aa.axis
+        return cls(np.concatenate(([w], xyz)), dtype=dtype)
+
+    @classmethod
+    def from_euler(cls, euler: EulerAngle, dtype: np.dtype = np.float64) -> Quaternion:
+        """Convert from Euler angles by composing axis rotations."""
+        q = euler.to_quaternion()
+        return cls(q.q, dtype=dtype)
+
     def __repr__(self) -> str:
         w, x, y, z = self.q
         return f"Quaternion([{w}, {x}, {y}, {z}])"
-
