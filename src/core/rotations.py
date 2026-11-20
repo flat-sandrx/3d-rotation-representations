@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Literal, Sequence
 
 import numpy as np
 
 AXIS = {"x": 0, "y": 1, "z": 2}
+EulerOrder = Literal["xyz", "xzy", "yxz", "yzx", "zxy", "zyx"]
+RotationKind = Literal["euler", "axis-angle", "quaternion"]
 
 
 def rotation_matrix_nd(
@@ -42,7 +44,7 @@ class EulerAngle:
     def __init__(
         self,
         angles: Sequence[float],
-        order: str = "zyx",
+        order: EulerOrder = "zyx",
         degrees: bool = False,
         dtype: np.dtype = np.float64,
     ) -> None:
@@ -60,9 +62,8 @@ class EulerAngle:
         dtype :
             Data type for the angles array.
         """
-        order = order.lower()
-        if len(order) != 3 or any(c not in AXIS for c in order):
-            raise ValueError("order must be a 3-character string of 'x', 'y', 'z'")
+        if len(order) != 3 or any(c not in AXIS for c in order) or len(set(order)) != 3:
+            raise ValueError("order must be a permutation of 'x', 'y', 'z'")
 
         angles_arr = np.asarray(angles, dtype=dtype)
         if angles_arr.shape != (3,):
@@ -100,7 +101,7 @@ class EulerAngle:
     def from_quaternion(
         cls,
         quaternion: Quaternion,
-        order: str = "zyx",
+        order: EulerOrder = "zyx",
         degrees: bool = False,
         dtype: np.dtype = np.float64,
     ) -> EulerAngle:
@@ -118,7 +119,6 @@ class EulerAngle:
         dtype :
             Data type for the angles array.
         """
-        order = order.lower()
         if len(order) != 3 or any(c not in AXIS for c in order) or len(set(order)) != 3:
             raise ValueError("order must be a permutation of 'x', 'y', 'z'")
 
@@ -147,7 +147,7 @@ class EulerAngle:
     def from_axis_angle(
         cls,
         axis_angle: AxisAngle,
-        order: str = "zyx",
+        order: EulerOrder = "zyx",
         degrees: bool = False,
         dtype: np.dtype = np.float64,
     ) -> EulerAngle:
@@ -216,7 +216,7 @@ class AxisAngle:
             self.axis, float(self.angle), degrees=False, dtype=self.axis.dtype
         )
 
-    def to_euler(self, order: str = "zyx", degrees: bool = False) -> EulerAngle:
+    def to_euler(self, order: EulerOrder = "zyx", degrees: bool = False) -> EulerAngle:
         """Convert to Euler angles via quaternion."""
         return EulerAngle.from_quaternion(
             self.to_quaternion(), order=order, degrees=degrees, dtype=self.axis.dtype
@@ -311,7 +311,7 @@ class Quaternion:
         """Convert to axis-angle."""
         return AxisAngle.from_quaternion(self, degrees=degrees, dtype=self.q.dtype)
 
-    def to_euler(self, order: str = "zyx", degrees: bool = False) -> EulerAngle:
+    def to_euler(self, order: EulerOrder = "zyx", degrees: bool = False) -> EulerAngle:
         """Convert to Euler angles."""
         return EulerAngle.from_quaternion(self, order=order, degrees=degrees, dtype=self.q.dtype)
 

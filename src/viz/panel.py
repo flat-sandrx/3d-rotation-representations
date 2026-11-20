@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import get_args
 
+import numpy as np
 import open3d.visualization.gui as gui
 
+from core.rotations import EulerOrder, RotationKind
 from viz.coordinates import HANDEDNESS_OPTIONS, UP_AXES, Z_UP, CoordinateSystem
 
 OnBool = Callable[[bool], None]
 OnCoordinateSystem = Callable[[CoordinateSystem], None]
+OnVec3 = Callable[[np.ndarray], None]
+OnRotation = Callable[[RotationKind, np.ndarray, EulerOrder], None]
+OnRotationMode = Callable[[RotationKind, EulerOrder], np.ndarray]
+OnNeedsLayout = Callable[[], None]
+
+EULER_LABELS: dict[str, EulerOrder] = {
+    f"Euler {o.upper()}": o for o in get_args(EulerOrder)
+}
+ROTATION_LABELS = tuple(EULER_LABELS) + ("Axis-Angle", "Quaternion")
+ROTATION_FIELDS = {
+    "euler": (("X", 0.0), ("Y", 0.0), ("Z", 0.0)),
+    "axis-angle": (("Ax", 0.0), ("Ay", 0.0), ("Az", 1.0), ("Angle", 0.0)),
+    "quaternion": (("W", 1.0), ("X", 0.0), ("Y", 0.0), ("Z", 0.0)),
+}
 
 
 class ControlPanel:
@@ -21,8 +38,14 @@ class ControlPanel:
         *,
         show_grid: bool = False,
         coordinate_system: CoordinateSystem = Z_UP,
+        translation: Sequence[float] = (0.0, 0.0, 0.0),
+        rotation_label: str = "Euler XYZ",
         on_show_grid: OnBool | None = None,
         on_coordinate_system: OnCoordinateSystem | None = None,
+        on_translation: OnVec3 | None = None,
+        on_rotation: OnRotation | None = None,
+        on_rotation_mode: OnRotationMode | None = None,
+        on_needs_layout: OnNeedsLayout | None = None,
     ) -> None:
         """
         Parameters
@@ -30,98 +53,195 @@ class ControlPanel:
         window :
             Parent window (used for theme metrics).
         show_grid :
-            Initial state of the Show Grid checkbox.
+            Initial Show Grid checkbox state.
         coordinate_system :
             Initial up-axis and handedness.
-        on_show_grid :
-            Callback invoked when Show Grid changes.
-        on_coordinate_system :
-            Callback invoked when the coordinate system changes.
+        translation :
+            Initial model translation [x, y, z].
+        rotation_label :
+            Initial label from ROTATION_LABELS.
+        on_show_grid, on_coordinate_system, on_translation, on_rotation :
+            Change callbacks.
+        on_rotation_mode :
+            Mode-change callback returning converted parameter values.
+        on_needs_layout :
+            Called when panel preferred size may change.
         """
         self.on_show_grid = on_show_grid
         self.on_coordinate_system = on_coordinate_system
+        self.on_translation = on_translation
+        self.on_rotation = on_rotation
+        self.on_rotation_mode = on_rotation_mode
+        self.on_needs_layout = on_needs_layout
         self.coordinate_system = coordinate_system
-        em = window.theme.font_size
+        self.euler_order: EulerOrder = EULER_LABELS[rotation_label]
+        self.em = window.theme.font_size
 
-        margins = gui.Margins(0.6 * em, 0.6 * em, 0.6 * em, 0.6 * em)
-        self.widget = gui.ScrollableVert(0.6 * em, margins)
+        margins = gui.Margins(0.6 * self.em, 0.6 * self.em, 0.6 * self.em, 0.6 * self.em)
+        self.widget = gui.ScrollableVert(0.6 * self.em, margins)
         self.widget.background_color = gui.Color(0.18, 0.18, 0.20, 0.94)
-
         title = gui.Label("Controls")
         title.text_color = gui.Color(0.9, 0.9, 0.92)
         self.widget.add_child(title)
 
-        section_margins = gui.Margins(0.4 * em, 0.3 * em, 0.4 * em, 0.3 * em)
+        sm = gui.Margins(0.4 * self.em, 0.3 * self.em, 0.4 * self.em, 0.3 * self.em)
+        sp = 0.4 * self.em
 
-        display = gui.CollapsableVert("Display", 0.4 * em, section_margins)
-        show_grid_cb = gui.Checkbox("Show Grid")
-        show_grid_cb.checked = show_grid
-        show_grid_cb.set_on_checked(self.on_show_grid_checked)
-        display.add_child(show_grid_cb)
+        display = gui.CollapsableVert("Display", sp, sm)
+        grid_cb = gui.Checkbox("Show Grid")
+        grid_cb.checked = show_grid
+        grid_cb.set_on_checked(self.on_show_grid_changed)
+        display.add_child(grid_cb)
         self.widget.add_child(display)
 
-        coordinates = gui.CollapsableVert("Coordinate System", 0.4 * em, section_margins)
-        self.up_combo = self.add_labeled_combo(
-            coordinates,
-            "Up axis",
-            UP_AXES,
-            coordinate_system.up_axis,
+        coords = gui.CollapsableVert("Coordinate System", sp, sm)
+        self.up_combo = self.add_combo(
+            coords, "Up axis", UP_AXES, coordinate_system.up_axis, self.on_coords_changed
         )
-        self.hand_combo = self.add_labeled_combo(
-            coordinates,
+        self.hand_combo = self.add_combo(
+            coords,
             "Handedness",
             HANDEDNESS_OPTIONS,
             coordinate_system.handedness,
+            self.on_coords_changed,
         )
-        self.widget.add_child(coordinates)
+        self.widget.add_child(coords)
 
-    def add_labeled_combo(
+        xf = gui.CollapsableVert("Transformation", sp, sm)
+        xf.add_child(gui.Label("Translation"))
+        self.translation_edits = {
+            a: self.add_number(xf, a.upper(), float(translation[i]), self.on_translation_changed)
+            for i, a in enumerate("xyz")
+        }
+        xf.add_child(gui.Label("Rotation"))
+        self.rotation_combo = self.add_combo(
+            xf, "Mode", ROTATION_LABELS, rotation_label, self.on_rotation_mode_changed
+        )
+        self.rotation_groups: dict[str, gui.Vert] = {}
+        self.rotation_edits: dict[str, dict[str, gui.NumberEdit]] = {}
+        for kind, fields in ROTATION_FIELDS.items():
+            group = gui.Vert(0.25 * self.em, gui.Margins(0, 0, 0, 0))
+            edits = {
+                name: self.add_number(group, name, val, self.on_rotation_value_changed)
+                for name, val in fields
+            }
+            xf.add_child(group)
+            self.rotation_groups[kind] = group
+            self.rotation_edits[kind] = edits
+        self.widget.add_child(xf)
+
+        for k, group in self.rotation_groups.items():
+            group.visible = k == "euler"
+
+    def add_combo(
         self,
         parent: gui.Widget,
         label: str,
         options: Sequence[str],
         selected: str,
+        on_changed: Callable[[str, int], None],
     ) -> gui.Combobox:
+        """Add a labeled combobox."""
         parent.add_child(gui.Label(label))
         combo = gui.Combobox()
         for option in options:
             combo.add_item(option)
         combo.selected_index = list(options).index(selected)
-        combo.set_on_selection_changed(self.on_coordinate_option_changed)
+        combo.set_on_selection_changed(on_changed)
         parent.add_child(combo)
         return combo
 
-    def layout(self, content: gui.Rect, context: gui.LayoutContext) -> None:
-        """
-        Position the panel within content.
+    def add_number(
+        self,
+        parent: gui.Widget,
+        label: str,
+        value: float,
+        on_changed: Callable[[float], None],
+    ) -> gui.NumberEdit:
+        """Add a labeled NumberEdit row."""
+        row = gui.Horiz(0.25 * self.em, gui.Margins(0, 0, 0, 0))
+        row.add_child(gui.Label(label))
+        row.add_stretch()
+        edit = gui.NumberEdit(gui.NumberEdit.DOUBLE)
+        edit.set_preferred_width(int(7 * self.em))
+        edit.set_value(value)
+        edit.set_on_value_changed(on_changed)
+        row.add_child(edit)
+        parent.add_child(row)
+        return edit
 
-        Parameters
-        ----------
-        content :
-            Available content rectangle of the window.
-        context :
-            Layout context from the window.
-        """
+    def layout(self, content: gui.Rect, context: gui.LayoutContext) -> None:
+        """Position the panel in the window content rect."""
         preferred = self.widget.calc_preferred_size(context, gui.Widget.Constraints())
         width = min(int(preferred.width), content.width)
         height = min(int(preferred.height), content.height)
         self.widget.frame = gui.Rect(
-            content.get_right() - width,
-            content.y,
-            width,
-            height,
+            content.get_right() - width, content.y, width, height
         )
 
-    def on_show_grid_checked(self, checked: bool) -> None:
-        """Forward the Show Grid checkbox state to on_show_grid."""
+    def set_rotation_values(self, kind: RotationKind, values: np.ndarray) -> None:
+        """Write parameter values into the NumberEdits for kind."""
+        fields = ROTATION_FIELDS[kind]
+        edits = self.rotation_edits[kind]
+        for (name, _), value in zip(fields, np.asarray(values, dtype=np.float64)):
+            edits[name].set_value(float(value))
+
+    def on_show_grid_changed(self, checked: bool) -> None:
         if self.on_show_grid is not None:
             self.on_show_grid(checked)
 
-    def on_coordinate_option_changed(self, _text: str, _index: int) -> None:
-        """Rebuild the coordinate system from the Up axis and Handedness combos."""
+    def on_coords_changed(self, _text: str, _index: int) -> None:
         self.coordinate_system = CoordinateSystem(
             up_axis=self.up_combo.selected_text,  # type: ignore[arg-type]
             handedness=self.hand_combo.selected_text,  # type: ignore[arg-type]
         )
         if self.on_coordinate_system is not None:
             self.on_coordinate_system(self.coordinate_system)
+
+    def on_translation_changed(self, _value: float) -> None:
+        if self.on_translation is not None:
+            self.on_translation(
+                np.array(
+                    [self.translation_edits[a].double_value for a in "xyz"],
+                    dtype=np.float64,
+                )
+            )
+
+    def selected_rotation(self) -> tuple[RotationKind, EulerOrder]:
+        """Return (kind, order) for the current Mode combobox selection."""
+        label = self.rotation_combo.selected_text
+        if label in EULER_LABELS:
+            self.euler_order = EULER_LABELS[label]
+            return "euler", self.euler_order
+        if label == "Axis-Angle":
+            return "axis-angle", self.euler_order
+        return "quaternion", self.euler_order
+
+    def on_rotation_mode_changed(self, _text: str, _index: int) -> None:
+        kind, order = self.selected_rotation()
+        for k, group in self.rotation_groups.items():
+            group.visible = k == kind
+        if self.on_needs_layout is not None:
+            self.on_needs_layout()
+        if self.on_rotation_mode is not None:
+            self.set_rotation_values(kind, self.on_rotation_mode(kind, order))
+        elif self.on_rotation is not None:
+            fields = ROTATION_FIELDS[kind]
+            edits = self.rotation_edits[kind]
+            self.on_rotation(
+                kind,
+                np.array([edits[name].double_value for name, _ in fields], dtype=np.float64),
+                order,
+            )
+
+    def on_rotation_value_changed(self, _value: float) -> None:
+        if self.on_rotation is None:
+            return
+        kind, order = self.selected_rotation()
+        fields = ROTATION_FIELDS[kind]
+        edits = self.rotation_edits[kind]
+        self.on_rotation(
+            kind,
+            np.array([edits[name].double_value for name, _ in fields], dtype=np.float64),
+            order,
+        )

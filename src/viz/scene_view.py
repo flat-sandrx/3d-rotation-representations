@@ -7,6 +7,7 @@ import open3d as o3d
 import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 
+from core.rotations import AxisAngle, EulerAngle, EulerOrder, Quaternion, RotationKind
 from viz.camera_controls import CameraControls
 from viz.coordinates import Z_UP, CoordinateSystem
 
@@ -38,7 +39,7 @@ def fading_ground_grid(
     Returns
     -------
     open3d.geometry.LineSet
-        Grid in the ground plane of ``coordinate_system``.
+        Grid in the ground plane of coordinate_system.
     """
     u, v = coordinate_system.ground_axes()
     points: list[list[float]] = []
@@ -102,6 +103,10 @@ class SceneView:
         self.grid_visible = False
         self.coordinate_system = coordinate_system
         self.axis_size = axis_size
+        self.translation = np.zeros(3, dtype=np.float64)
+        self.rotation_kind: RotationKind = "euler"
+        self.euler_order: EulerOrder = "xyz"
+        self.rotation_values = np.zeros(3, dtype=np.float64)
 
         axes = o3d.geometry.TriangleMesh.create_coordinate_frame(size=axis_size)
         axes_material = rendering.MaterialRecord()
@@ -115,6 +120,7 @@ class SceneView:
         monkey_material.shader = "defaultLit"
         monkey_material.base_color = [0.75, 0.75, 0.78, 1.0]
         self.widget.scene.add_geometry(MONKEY_NAME, monkey, monkey_material)
+        self.apply_model_transform()
 
         self.grid_material = rendering.MaterialRecord()
         self.grid_material.shader = "unlitLine"
@@ -168,6 +174,89 @@ class SceneView:
 
     def apply_axes_transform(self) -> None:
         self.scene.set_geometry_transform(AXES_NAME, self.axes_transform())
+
+    def current_rotation(self) -> EulerAngle | AxisAngle | Quaternion:
+        """Return the active rotation as a Rotations object."""
+        values = self.rotation_values
+        if self.rotation_kind == "euler":
+            return EulerAngle(values, order=self.euler_order, degrees=True)
+        if self.rotation_kind == "axis-angle":
+            return AxisAngle(values[:3], float(values[3]), degrees=True)
+        return Quaternion(values)
+
+    def rotation_matrix(self) -> np.ndarray:
+        """3x3 rotation from the active representation in core.rotations."""
+        return self.current_rotation().to_matrix()
+
+    def model_transform(self) -> np.ndarray:
+        """4x4 model matrix from translation and the active rotation."""
+        transform = np.eye(4, dtype=np.float64)
+        transform[:3, :3] = self.rotation_matrix()
+        transform[:3, 3] = self.translation
+        return transform
+
+    def apply_model_transform(self) -> None:
+        """Apply the current translation/rotation to the monkey model."""
+        self.scene.set_geometry_transform(MONKEY_NAME, self.model_transform())
+
+    def set_translation(self, translation: np.ndarray) -> None:
+        """
+        Parameters
+        ----------
+        translation :
+            Model translation [x, y, z].
+        """
+        self.translation = np.asarray(translation, dtype=np.float64)
+        self.apply_model_transform()
+
+    def set_rotation(
+        self,
+        kind: RotationKind,
+        values: np.ndarray,
+        order: EulerOrder,
+    ) -> None:
+        """
+        Parameters
+        ----------
+        kind :
+            "euler", "axis-angle", or "quaternion".
+        values :
+            Parameter vector for that kind (degrees for Euler / axis-angle).
+        order :
+            Euler apply-order (used when kind is "euler").
+        """
+        self.rotation_kind = kind
+        self.euler_order = order
+        self.rotation_values = np.asarray(values, dtype=np.float64)
+        self.apply_model_transform()
+
+    def convert_rotation(self, kind: RotationKind, order: EulerOrder) -> np.ndarray:
+        """
+        Switch representation while preserving the current orientation.
+
+        Parameters
+        ----------
+        kind :
+            Target representation kind.
+        order :
+            Euler apply-order (used when kind is "euler").
+
+        Returns
+        -------
+        numpy.ndarray
+            Parameter vector for the target kind.
+        """
+        current = self.current_rotation()
+        q = current if isinstance(current, Quaternion) else current.to_quaternion()
+        if kind == "euler":
+            values = np.degrees(q.to_euler(order).angles)
+        elif kind == "axis-angle":
+            aa = q.to_axis_angle()
+            values = np.array([*aa.axis, float(np.degrees(aa.angle))], dtype=np.float64)
+        else:
+            values = np.asarray(q.q, dtype=np.float64)
+        self.set_rotation(kind, values, order)
+        return values
 
     def set_coordinate_system(self, coordinate_system: CoordinateSystem) -> None:
         """

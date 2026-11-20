@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import numpy as np
 import open3d.visualization.gui as gui
 
+from core.rotations import EulerOrder, RotationKind
 from viz.coordinates import Z_UP, CoordinateSystem
 from viz.panel import ControlPanel
 from viz.scene_view import SceneView
@@ -41,11 +43,19 @@ class App:
             coordinate_system=self.coordinate_system,
             on_show_grid=self.on_show_grid,
             on_coordinate_system=self.on_coordinate_system,
+            on_translation=self.on_translation,
+            on_rotation=self.on_rotation,
+            on_rotation_mode=self.on_rotation_mode,
+            on_needs_layout=self.request_layout,
         )
 
         self.window.add_child(self.scene_view.widget)
         self.window.add_child(self.panel.widget)
         self.window.set_on_layout(self.on_layout)
+
+    def request_layout(self) -> None:
+        """Ask the window to relayout after panel content changes."""
+        self.window.set_needs_layout()
 
     def on_show_grid(self, checked: bool) -> None:
         """Update grid visibility from the control panel."""
@@ -56,7 +66,24 @@ class App:
         """Update up-axis and handedness from the control panel."""
         self.coordinate_system = coordinate_system
         self.scene_view.set_coordinate_system(coordinate_system)
-        self.window.set_needs_layout()
+        self.request_layout()
+
+    def on_translation(self, translation: np.ndarray) -> None:
+        """Update model translation from the control panel."""
+        self.scene_view.set_translation(translation)
+
+    def on_rotation(
+        self,
+        kind: RotationKind,
+        values: np.ndarray,
+        order: EulerOrder,
+    ) -> None:
+        """Update model rotation from the selected representation."""
+        self.scene_view.set_rotation(kind, values, order)
+
+    def on_rotation_mode(self, kind: RotationKind, order: EulerOrder) -> np.ndarray:
+        """Convert the current orientation into the newly selected mode."""
+        return self.scene_view.convert_rotation(kind, order)
 
     def on_layout(self, context: gui.LayoutContext) -> None:
         """Assign frames for the scene and panel."""
