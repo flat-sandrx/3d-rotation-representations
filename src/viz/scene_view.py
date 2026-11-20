@@ -8,20 +8,26 @@ import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 
 from viz.camera_controls import CameraControls
+from viz.coordinates import Z_UP, CoordinateSystem
 
 GRID_NAME = "grid"
+MONKEY_NAME = "monkey"
+AXES_NAME = "axes"
 
 
-def fading_xy_grid(
+def fading_ground_grid(
+    coordinate_system: CoordinateSystem,
     half_extent: float = 24.0,
     step: float = 1.0,
     fade_start: float = 0.65,
 ) -> o3d.geometry.LineSet:
     """
-    Build an XY line grid with edge falloff.
+    Build a ground-plane line grid with edge falloff.
 
     Parameters
     ----------
+    coordinate_system :
+        Up-axis convention; the grid lies in the plane orthogonal to up.
     half_extent :
         Half-width of the grid in world units.
     step :
@@ -32,8 +38,9 @@ def fading_xy_grid(
     Returns
     -------
     open3d.geometry.LineSet
-        Grid in the XY plane (Z up).
+        Grid in the ground plane of ``coordinate_system``.
     """
+    u, v = coordinate_system.ground_axes()
     points: list[list[float]] = []
     lines: list[list[int]] = []
     colors: list[list[float]] = []
@@ -45,17 +52,21 @@ def fading_xy_grid(
         if r <= fade_start:
             fade = 1.0
         else:
-            u = (r - fade_start) / (1.0 - fade_start)
-            fade = (1.0 - u) ** 2
+            frac = (r - fade_start) / (1.0 - fade_start)
+            fade = (1.0 - frac) ** 2
         intensity = 0.35 * fade
 
         idx = len(points)
-        points.extend([[-half_extent, t, 0.0], [half_extent, t, 0.0]])
+        p0 = (-half_extent * u + t * v).tolist()
+        p1 = (half_extent * u + t * v).tolist()
+        points.extend([p0, p1])
         lines.append([idx, idx + 1])
         colors.append([intensity, intensity, intensity])
 
         idx = len(points)
-        points.extend([[t, -half_extent, 0.0], [t, half_extent, 0.0]])
+        p0 = (t * u - half_extent * v).tolist()
+        p1 = (t * u + half_extent * v).tolist()
+        points.extend([p0, p1])
         lines.append([idx, idx + 1])
         colors.append([intensity, intensity, intensity])
 
@@ -67,9 +78,14 @@ def fading_xy_grid(
 
 
 class SceneView:
-    """Open3D scene containing a coordinate frame and optional ground grid."""
+    """Open3D scene with a model,coordinate frame, and optional ground grid."""
 
-    def __init__(self, renderer: rendering.Renderer, axis_size: float = 1.0) -> None:
+    def __init__(
+        self,
+        renderer: rendering.Renderer,
+        axis_size: float = 1.0,
+        coordinate_system: CoordinateSystem = Z_UP,
+    ) -> None:
         """
         Parameters
         ----------
@@ -77,35 +93,60 @@ class SceneView:
             Window renderer used to create the scene.
         axis_size :
             Length of the coordinate-frame axes.
+        coordinate_system :
+            Initial up-axis convention.
         """
         self.widget = gui.SceneWidget()
         self.widget.scene = rendering.Open3DScene(renderer)
         self.widget.scene.set_background([0.12, 0.12, 0.14, 1.0])
         self.grid_visible = False
+        self.coordinate_system = coordinate_system
+        self.axis_size = axis_size
 
         axes = o3d.geometry.TriangleMesh.create_coordinate_frame(size=axis_size)
         axes_material = rendering.MaterialRecord()
         axes_material.shader = "defaultUnlit"
-        self.widget.scene.add_geometry("axes", axes, axes_material)
+        self.widget.scene.add_geometry(AXES_NAME, axes, axes_material)
+        self.apply_axes_transform()
 
-        grid = fading_xy_grid(half_extent=24.0, step=1.0)
-        grid_material = rendering.MaterialRecord()
-        grid_material.shader = "unlitLine"
-        grid_material.line_width = 1.0
-        self.widget.scene.add_geometry(GRID_NAME, grid, grid_material)
-        self.widget.scene.show_geometry(GRID_NAME, False)
+        monkey = o3d.io.read_triangle_mesh(o3d.data.MonkeyModel().path)
+        monkey.compute_vertex_normals()
+        monkey_material = rendering.MaterialRecord()
+        monkey_material.shader = "defaultLit"
+        monkey_material.base_color = [0.75, 0.75, 0.78, 1.0]
+        self.widget.scene.add_geometry(MONKEY_NAME, monkey, monkey_material)
 
-        bounds = axes.get_axis_aligned_bounding_box()
+        self.grid_material = rendering.MaterialRecord()
+        self.grid_material.shader = "unlitLine"
+        self.grid_material.line_width = 1.0
+        self.add_grid()
+
+        bounds = monkey.get_axis_aligned_bounding_box()
         center = bounds.get_center()
         self.widget.setup_camera(60.0, bounds, center)
-        self.widget.look_at(center, center + [1.5, 1.2, 1.5], [0.0, 0.0, 1.0])
+        extent = bounds.get_extent()
+        distance = float(np.linalg.norm(extent)) * 1.2
+        eye = self.default_eye(center, distance)
+        self.widget.look_at(center, eye, self.coordinate_system.up_vector)
         self.widget.center_of_rotation = center
-        self.camera_controls = CameraControls(self.widget)
+        self.camera_controls = CameraControls(self.widget, self.coordinate_system)
 
     @property
     def scene(self) -> rendering.Open3DScene:
         """Underlying Open3D scene."""
         return self.widget.scene
+
+    def default_eye(self, center: np.ndarray, distance: float) -> np.ndarray:
+        u, v = self.coordinate_system.ground_axes()
+        up = self.coordinate_system.up_vector
+        return center + distance * (0.85 * u + 0.55 * v + 0.45 * up)
+
+    def add_grid(self) -> None:
+        grid = fading_ground_grid(self.coordinate_system)
+        if self.scene.has_geometry(GRID_NAME):
+            self.scene.remove_geometry(GRID_NAME)
+        self.scene.add_geometry(GRID_NAME, grid, self.grid_material)
+        self.scene.show_geometry(GRID_NAME, self.grid_visible)
 
     def set_grid_visible(self, visible: bool) -> None:
         """
@@ -116,3 +157,26 @@ class SceneView:
         """
         self.grid_visible = visible
         self.scene.show_geometry(GRID_NAME, visible)
+
+    def axes_transform(self) -> np.ndarray:
+        scale = self.coordinate_system.axes_scale()
+        transform = np.eye(4, dtype=np.float64)
+        transform[0, 0] = scale[0]
+        transform[1, 1] = scale[1]
+        transform[2, 2] = scale[2]
+        return transform
+
+    def apply_axes_transform(self) -> None:
+        self.scene.set_geometry_transform(AXES_NAME, self.axes_transform())
+
+    def set_coordinate_system(self, coordinate_system: CoordinateSystem) -> None:
+        """
+        Parameters
+        ----------
+        coordinate_system :
+            Up-axis and handedness to apply to grid, axes, and camera orbit.
+        """
+        self.coordinate_system = coordinate_system
+        self.add_grid()
+        self.apply_axes_transform()
+        self.camera_controls.set_coordinate_system(coordinate_system)

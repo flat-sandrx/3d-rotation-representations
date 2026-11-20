@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import open3d.visualization.gui as gui
 
+from viz.coordinates import Z_UP, CoordinateSystem
 from viz.panel import ControlPanel
 from viz.scene_view import SceneView
 
@@ -27,12 +28,19 @@ class App:
         )
 
         self.show_grid = True
-        self.scene_view = SceneView(self.window.renderer, axis_size=axis_size)
+        self.coordinate_system = Z_UP
+        self.scene_view = SceneView(
+            self.window.renderer,
+            axis_size=axis_size,
+            coordinate_system=self.coordinate_system,
+        )
         self.scene_view.set_grid_visible(self.show_grid)
         self.panel = ControlPanel(
             self.window,
             show_grid=self.show_grid,
+            coordinate_system=self.coordinate_system,
             on_show_grid=self.on_show_grid,
+            on_coordinate_system=self.on_coordinate_system,
         )
 
         self.window.add_child(self.scene_view.widget)
@@ -43,6 +51,12 @@ class App:
         """Update grid visibility from the control panel."""
         self.show_grid = checked
         self.scene_view.set_grid_visible(checked)
+
+    def on_coordinate_system(self, coordinate_system: CoordinateSystem) -> None:
+        """Update up-axis and handedness from the control panel."""
+        self.coordinate_system = coordinate_system
+        self.scene_view.set_coordinate_system(coordinate_system)
+        self.window.set_needs_layout()
 
     def on_layout(self, context: gui.LayoutContext) -> None:
         """Assign frames for the scene and panel."""
