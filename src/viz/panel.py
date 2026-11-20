@@ -37,10 +37,12 @@ class ControlPanel:
         window: gui.Window,
         *,
         show_grid: bool = False,
+        show_gimbal: bool = True,
         coordinate_system: CoordinateSystem = Z_UP,
         translation: Sequence[float] = (0.0, 0.0, 0.0),
         rotation_label: str = "Euler XYZ",
         on_show_grid: OnBool | None = None,
+        on_show_gimbal: OnBool | None = None,
         on_coordinate_system: OnCoordinateSystem | None = None,
         on_translation: OnVec3 | None = None,
         on_rotation: OnRotation | None = None,
@@ -54,13 +56,16 @@ class ControlPanel:
             Parent window (used for theme metrics).
         show_grid :
             Initial Show Grid checkbox state.
+        show_gimbal :
+            Initial Show Gimbal checkbox state.
         coordinate_system :
             Initial up-axis and handedness.
         translation :
             Initial model translation [x, y, z].
         rotation_label :
             Initial label from ROTATION_LABELS.
-        on_show_grid, on_coordinate_system, on_translation, on_rotation :
+        on_show_grid, on_show_gimbal, on_coordinate_system, on_translation,
+        on_rotation :
             Change callbacks.
         on_rotation_mode :
             Mode-change callback returning converted parameter values.
@@ -68,6 +73,7 @@ class ControlPanel:
             Called when panel preferred size may change.
         """
         self.on_show_grid = on_show_grid
+        self.on_show_gimbal = on_show_gimbal
         self.on_coordinate_system = on_coordinate_system
         self.on_translation = on_translation
         self.on_rotation = on_rotation
@@ -92,6 +98,10 @@ class ControlPanel:
         grid_cb.checked = show_grid
         grid_cb.set_on_checked(self.on_show_grid_changed)
         display.add_child(grid_cb)
+        gimbal_cb = gui.Checkbox("Show Gimbal")
+        gimbal_cb.checked = show_gimbal
+        gimbal_cb.set_on_checked(self.on_show_gimbal_changed)
+        display.add_child(gimbal_cb)
         self.widget.add_child(display)
 
         coords = gui.CollapsableVert("Coordinate System", sp, sm)
@@ -189,6 +199,10 @@ class ControlPanel:
     def on_show_grid_changed(self, checked: bool) -> None:
         if self.on_show_grid is not None:
             self.on_show_grid(checked)
+
+    def on_show_gimbal_changed(self, checked: bool) -> None:
+        if self.on_show_gimbal is not None:
+            self.on_show_gimbal(checked)
 
     def on_coords_changed(self, _text: str, _index: int) -> None:
         self.coordinate_system = CoordinateSystem(

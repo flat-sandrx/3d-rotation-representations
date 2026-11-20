@@ -8,12 +8,15 @@ import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 
 from core.rotations import AxisAngle, EulerAngle, EulerOrder, Quaternion, RotationKind
+from viz.axes_overlay import AxesOverlay
 from viz.camera_controls import CameraControls
 from viz.coordinates import Z_UP, CoordinateSystem
+from viz.gimbal import EulerGimbal
+from viz.model import default_model
 
 GRID_NAME = "grid"
-MONKEY_NAME = "monkey"
-AXES_NAME = "axes"
+MODEL_NAME = "model"
+LOCAL_AXES_NAME = "local_axes"
 
 
 def fading_ground_grid(
@@ -97,6 +100,7 @@ class SceneView:
         coordinate_system :
             Initial up-axis convention.
         """
+        self._axes_overlay_key: tuple | None = None
         self.widget = gui.SceneWidget()
         self.widget.scene = rendering.Open3DScene(renderer)
         self.widget.scene.set_background([0.12, 0.12, 0.14, 1.0])
@@ -108,18 +112,19 @@ class SceneView:
         self.euler_order: EulerOrder = "xyz"
         self.rotation_values = np.zeros(3, dtype=np.float64)
 
-        axes = o3d.geometry.TriangleMesh.create_coordinate_frame(size=axis_size)
-        axes_material = rendering.MaterialRecord()
-        axes_material.shader = "defaultUnlit"
-        self.widget.scene.add_geometry(AXES_NAME, axes, axes_material)
-        self.apply_axes_transform()
+        model = default_model()
+        model_material = rendering.MaterialRecord()
+        model_material.shader = "defaultLit"
+        model_material.base_color = [0.75, 0.75, 0.78, 1.0]
+        self.widget.scene.add_geometry(MODEL_NAME, model, model_material)
 
-        monkey = o3d.io.read_triangle_mesh(o3d.data.MonkeyModel().path)
-        monkey.compute_vertex_normals()
-        monkey_material = rendering.MaterialRecord()
-        monkey_material.shader = "defaultLit"
-        monkey_material.base_color = [0.75, 0.75, 0.78, 1.0]
-        self.widget.scene.add_geometry(MONKEY_NAME, monkey, monkey_material)
+        local_axes = o3d.geometry.TriangleMesh.create_coordinate_frame(size=1.25 * axis_size)
+        local_axes_material = rendering.MaterialRecord()
+        local_axes_material.shader = "defaultUnlit"
+        self.widget.scene.add_geometry(LOCAL_AXES_NAME, local_axes, local_axes_material)
+
+        self.gimbal = EulerGimbal(radius=1.55 * axis_size)
+        self.gimbal.add_to_scene(self.widget.scene)
         self.apply_model_transform()
 
         self.grid_material = rendering.MaterialRecord()
@@ -127,7 +132,10 @@ class SceneView:
         self.grid_material.line_width = 1.0
         self.add_grid()
 
-        bounds = monkey.get_axis_aligned_bounding_box()
+        self.axes_overlay = AxesOverlay(renderer)
+        self.axes_overlay.apply_scale(self.coordinate_system)
+
+        bounds = model.get_axis_aligned_bounding_box()
         center = bounds.get_center()
         self.widget.setup_camera(60.0, bounds, center)
         extent = bounds.get_extent()
@@ -164,16 +172,22 @@ class SceneView:
         self.grid_visible = visible
         self.scene.show_geometry(GRID_NAME, visible)
 
-    def axes_transform(self) -> np.ndarray:
-        scale = self.coordinate_system.axes_scale()
-        transform = np.eye(4, dtype=np.float64)
-        transform[0, 0] = scale[0]
-        transform[1, 1] = scale[1]
-        transform[2, 2] = scale[2]
-        return transform
+    def update_axes_overlay(self) -> None:
+        """Match the overlay to the main camera if the view changed."""
+        eye = self.camera_controls.camera_eye()
+        center = np.asarray(self.widget.center_of_rotation, dtype=np.float64)
+        up = self.coordinate_system.up_vector
+        key = (tuple(eye.tolist()), tuple(center.tolist()), tuple(up.tolist()))
+        if key == self._axes_overlay_key:
+            return
+        self._axes_overlay_key = key
+        self.axes_overlay.sync_camera(eye, center, up)
 
-    def apply_axes_transform(self) -> None:
-        self.scene.set_geometry_transform(AXES_NAME, self.axes_transform())
+    def layout_axes_overlay(self, content: gui.Rect) -> None:
+        """Place the global axes overlay and sync its camera."""
+        self.axes_overlay.layout(content)
+        self._axes_overlay_key = None
+        self.update_axes_overlay()
 
     def current_rotation(self) -> EulerAngle | AxisAngle | Quaternion:
         """Return the active rotation as a Rotations object."""
@@ -196,8 +210,41 @@ class SceneView:
         return transform
 
     def apply_model_transform(self) -> None:
-        """Apply the current translation/rotation to the monkey model."""
-        self.scene.set_geometry_transform(MONKEY_NAME, self.model_transform())
+        """Apply the current translation/rotation to the model, local axes, and gimbal."""
+        transform = self.model_transform()
+        self.scene.set_geometry_transform(MODEL_NAME, transform)
+        self.scene.set_geometry_transform(LOCAL_AXES_NAME, transform)
+        self.apply_gimbal_transform()
+
+    def euler_angles_radians(self) -> np.ndarray:
+        """Euler angles for the active euler_order (radians)."""
+        if self.rotation_kind == "euler":
+            return np.radians(self.rotation_values)
+        current = self.current_rotation()
+        q = current if isinstance(current, Quaternion) else current.to_quaternion()
+        return q.to_euler(self.euler_order).angles
+
+    def apply_gimbal_transform(self) -> None:
+        """Pose the nested Euler rings from the current orientation."""
+        if not self.gimbal.visible:
+            return
+        self.gimbal.update(
+            self.scene,
+            self.euler_angles_radians(),
+            self.euler_order,
+            self.translation,
+        )
+
+    def set_gimbal_visible(self, visible: bool) -> None:
+        """
+        Parameters
+        ----------
+        visible :
+            If True, show the Euler gimbal rings; otherwise hide them.
+        """
+        self.gimbal.set_visible(self.scene, visible)
+        if visible:
+            self.apply_gimbal_transform()
 
     def set_translation(self, translation: np.ndarray) -> None:
         """
@@ -267,5 +314,7 @@ class SceneView:
         """
         self.coordinate_system = coordinate_system
         self.add_grid()
-        self.apply_axes_transform()
+        self.axes_overlay.apply_scale(coordinate_system)
         self.camera_controls.set_coordinate_system(coordinate_system)
+        self._axes_overlay_key = None
+        self.update_axes_overlay()

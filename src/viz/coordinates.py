@@ -12,6 +12,11 @@ Handedness = Literal["Right-handed", "Left-handed"]
 
 UP_AXES: tuple[UpAxis, ...] = ("Z-up", "Y-up")
 HANDEDNESS_OPTIONS: tuple[Handedness, ...] = ("Right-handed", "Left-handed")
+AXIS_COLOR = {
+    "x": [1.0, 0.0, 0.0, 1.0],
+    "y": [0.0, 1.0, 0.0, 1.0],
+    "z": [0.0, 0.0, 1.0, 1.0],
+}
 
 _UP_VECTORS: dict[UpAxis, tuple[float, float, float]] = {
     "Z-up": (0.0, 0.0, 1.0),
