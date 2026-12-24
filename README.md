@@ -36,12 +36,18 @@ The evaluation compares Euler ZYX lerp with quaternion slerp. Slerp follows the 
 Round-trip conversion tests run on 1000 Haar-uniform rotations and report the maximum geodesic error. The same command writes the interpolation figures above.
 
 ```bash
-uv run python -m eval
+python src/eval
 ```
 
 ## Run
 
+Set up a virtual environment from `pyproject.toml` first. With uv:
+
 ```bash
 uv sync
-uv run python src/main.py
+source .venv/bin/activate
+```
+
+```bash
+python src/main.py
 ```
