@@ -7,8 +7,8 @@ import open3d.visualization.gui as gui
 
 from core.rotations import EulerOrder, RotationKind
 from viz.coordinates import Z_UP, CoordinateSystem
-from viz.panel import ControlPanel
-from viz.scene_view import SceneView
+from ui.panel import ControlPanel
+from viz.scene.scene_view import SceneView
 
 
 class App:

@@ -8,11 +8,11 @@ import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 
 from core.rotations import AxisAngle, EulerAngle, EulerOrder, Quaternion, RotationKind
-from viz.axes_overlay import AxesOverlay
-from viz.camera_controls import CameraControls
+from viz.assets.model import default_model
 from viz.coordinates import Z_UP, CoordinateSystem
-from viz.gimbal import EulerGimbal
-from viz.model import default_model
+from viz.scene.axes_overlay import AxesOverlay
+from viz.scene.camera_controls import CameraControls
+from viz.scene.gimbal import EulerGimbal
 
 GRID_NAME = "grid"
 MODEL_NAME = "model"

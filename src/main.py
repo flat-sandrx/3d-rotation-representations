@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import open3d.visualization.gui as gui
 
-from viz.app import App
+from ui.app import App
 
 
 def main() -> None:
