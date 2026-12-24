@@ -7,16 +7,19 @@ import open3d as o3d
 import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 
+from core.interpolation import InterpolationMethod
 from core.rotations import AxisAngle, EulerAngle, EulerOrder, Quaternion, RotationKind
 from viz.assets.model import default_model
 from viz.coordinates import Z_UP, CoordinateSystem
 from viz.scene.axes_overlay import AxesOverlay
 from viz.scene.camera_controls import CameraControls
 from viz.scene.gimbal import EulerGimbal
+from viz.scene.rotation_path import PATH_NAME, path_material, rotation_path_lineset
 
 GRID_NAME = "grid"
 MODEL_NAME = "model"
 LOCAL_AXES_NAME = "local_axes"
+PATH_SAMPLES_RADIUS_SCALE = 1.25
 
 
 def fading_ground_grid(
@@ -105,6 +108,13 @@ class SceneView:
         self.widget.scene = rendering.Open3DScene(renderer)
         self.widget.scene.set_background([0.12, 0.12, 0.14, 1.0])
         self.grid_visible = False
+        self.local_axes_visible = True
+        self.rotation_path_visible = True
+        self._path_orientations: list[Quaternion] | None = None
+        self._path_method: InterpolationMethod = "slerp"
+        self._path_euler_order: EulerOrder = "xyz"
+        self._path_start: Quaternion | None = None
+        self._path_end: Quaternion | None = None
         self.coordinate_system = coordinate_system
         self.axis_size = axis_size
         self.translation = np.zeros(3, dtype=np.float64)
@@ -131,6 +141,7 @@ class SceneView:
         self.grid_material.shader = "unlitLine"
         self.grid_material.line_width = 1.0
         self.add_grid()
+        self.path_material = path_material()
 
         self.axes_overlay = AxesOverlay(renderer)
         self.axes_overlay.apply_scale(self.coordinate_system)
@@ -171,6 +182,78 @@ class SceneView:
         """
         self.grid_visible = visible
         self.scene.show_geometry(GRID_NAME, visible)
+
+    def set_local_axes_visible(self, visible: bool) -> None:
+        """
+        Parameters
+        ----------
+        visible :
+            If True, show the model-local coordinate frame; otherwise hide it.
+        """
+        self.local_axes_visible = visible
+        self.scene.show_geometry(LOCAL_AXES_NAME, visible)
+
+    def set_rotation_path_visible(self, visible: bool) -> None:
+        """
+        Parameters
+        ----------
+        visible :
+            If True, show the interpolation axis-tip traces; otherwise hide them.
+        """
+        self.rotation_path_visible = visible
+        if self.scene.has_geometry(PATH_NAME):
+            self.scene.show_geometry(PATH_NAME, visible)
+
+    def set_rotation_path(
+        self,
+        orientations: list[Quaternion] | None,
+        *,
+        method: InterpolationMethod = "slerp",
+        euler_order: EulerOrder = "xyz",
+        start: Quaternion | None = None,
+        end: Quaternion | None = None,
+    ) -> None:
+        """
+        Rebuild the interpolation path from clip samples.
+
+        Parameters
+        ----------
+        orientations :
+            Samples from start to end, or None to clear the path.
+        method :
+            Active interpolation method. Euler lerp uses nested gimbal stages.
+        euler_order :
+            Apply-order for Euler lerp, matching the interpolation gimbal order.
+        start, end :
+            Clip endpoints, required for Euler lerp stage traces.
+        """
+        self._path_orientations = None if orientations is None else list(orientations)
+        self._path_method = method
+        self._path_euler_order = euler_order
+        self._path_start = start
+        self._path_end = end
+        self.rebuild_rotation_path()
+
+    def rebuild_rotation_path(self) -> None:
+        """Refresh path geometry at the current translation."""
+        if self.scene.has_geometry(PATH_NAME):
+            self.scene.remove_geometry(PATH_NAME)
+        if self._path_orientations is None or len(self._path_orientations) < 2:
+            return
+        if self._path_start is None or self._path_end is None:
+            return
+        path = rotation_path_lineset(
+            method=self._path_method,
+            orientations=self._path_orientations,
+            start=self._path_start,
+            end=self._path_end,
+            euler_order=self._path_euler_order,
+            translation=self.translation,
+            axis_radius=PATH_SAMPLES_RADIUS_SCALE * self.axis_size,
+            gimbal_radii=self.gimbal.radii,
+        )
+        self.scene.add_geometry(PATH_NAME, path, self.path_material)
+        self.scene.show_geometry(PATH_NAME, self.rotation_path_visible)
 
     def update_axes_overlay(self) -> None:
         """Match the overlay to the main camera if the view changed."""
@@ -255,6 +338,7 @@ class SceneView:
         """
         self.translation = np.asarray(translation, dtype=np.float64)
         self.apply_model_transform()
+        self.rebuild_rotation_path()
 
     def set_rotation(
         self,

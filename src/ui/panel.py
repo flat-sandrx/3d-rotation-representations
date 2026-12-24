@@ -8,6 +8,7 @@ from typing import get_args
 import numpy as np
 import open3d.visualization.gui as gui
 
+from core.interpolation import InterpolationMethod
 from core.rotations import EulerOrder, RotationKind
 from viz.coordinates import HANDEDNESS_OPTIONS, UP_AXES, Z_UP, CoordinateSystem
 
@@ -17,6 +18,10 @@ OnVec3 = Callable[[np.ndarray], None]
 OnRotation = Callable[[RotationKind, np.ndarray, EulerOrder], None]
 OnRotationMode = Callable[[RotationKind, EulerOrder], np.ndarray]
 OnNeedsLayout = Callable[[], None]
+OnVoid = Callable[[], None]
+OnFloat = Callable[[float], None]
+OnInterpMethod = Callable[[InterpolationMethod], None]
+OnInterpOrder = Callable[[EulerOrder], None]
 
 EULER_LABELS: dict[str, EulerOrder] = {
     f"Euler {o.upper()}": o for o in get_args(EulerOrder)
@@ -27,6 +32,13 @@ ROTATION_FIELDS = {
     "axis-angle": (("Ax", 0.0), ("Ay", 0.0), ("Az", 1.0), ("Angle", 0.0)),
     "quaternion": (("W", 1.0), ("X", 0.0), ("Y", 0.0), ("Z", 0.0)),
 }
+INTERP_METHOD_LABELS: dict[str, InterpolationMethod] = {
+    "Quaternion slerp": "slerp",
+    "Euler lerp": "euler",
+}
+EULER_ORDER_LABELS: dict[str, EulerOrder] = {o.upper(): o for o in get_args(EulerOrder)}
+DURATION_MIN = 0.25
+DURATION_MAX = 12.0
 
 
 class ControlPanel:
@@ -38,16 +50,27 @@ class ControlPanel:
         *,
         show_grid: bool = False,
         show_gimbal: bool = True,
+        show_local_axes: bool = True,
+        show_rotation_path: bool = True,
         coordinate_system: CoordinateSystem = Z_UP,
         translation: Sequence[float] = (0.0, 0.0, 0.0),
         rotation_label: str = "Euler XYZ",
         on_show_grid: OnBool | None = None,
         on_show_gimbal: OnBool | None = None,
+        on_show_local_axes: OnBool | None = None,
+        on_show_rotation_path: OnBool | None = None,
         on_coordinate_system: OnCoordinateSystem | None = None,
         on_translation: OnVec3 | None = None,
         on_rotation: OnRotation | None = None,
         on_rotation_mode: OnRotationMode | None = None,
         on_needs_layout: OnNeedsLayout | None = None,
+        on_capture_start: OnVoid | None = None,
+        on_capture_end: OnVoid | None = None,
+        on_interp_method: OnInterpMethod | None = None,
+        on_interp_order: OnInterpOrder | None = None,
+        on_play_toggle: OnVoid | None = None,
+        on_interp_t: OnFloat | None = None,
+        on_interp_duration: OnFloat | None = None,
     ) -> None:
         """
         Parameters
@@ -58,27 +81,49 @@ class ControlPanel:
             Initial Show Grid checkbox state.
         show_gimbal :
             Initial Show Gimbal checkbox state.
+        show_local_axes :
+            Initial Show Local Axes checkbox state.
+        show_rotation_path :
+            Initial Show Rotation Path checkbox state.
         coordinate_system :
             Initial up-axis and handedness.
         translation :
             Initial model translation [x, y, z].
         rotation_label :
             Initial label from ROTATION_LABELS.
-        on_show_grid, on_show_gimbal, on_coordinate_system, on_translation,
-        on_rotation :
+        on_show_grid, on_show_gimbal, on_show_local_axes, on_show_rotation_path,
+        on_coordinate_system, on_translation, on_rotation :
             Change callbacks.
         on_rotation_mode :
             Mode-change callback returning converted parameter values.
         on_needs_layout :
             Called when panel preferred size may change.
+        on_capture_start, on_capture_end :
+            Snapshot the current orientation as an interpolation endpoint.
+        on_interp_method, on_interp_order :
+            Interpolation method and Euler-order callbacks.
+        on_play_toggle :
+            Play or pause the current interpolation clip.
+        on_interp_t, on_interp_duration :
+            Timeline and duration callbacks.
         """
         self.on_show_grid = on_show_grid
         self.on_show_gimbal = on_show_gimbal
+        self.on_show_local_axes = on_show_local_axes
+        self.on_show_rotation_path = on_show_rotation_path
         self.on_coordinate_system = on_coordinate_system
         self.on_translation = on_translation
         self.on_rotation = on_rotation
         self.on_rotation_mode = on_rotation_mode
         self.on_needs_layout = on_needs_layout
+        self.on_capture_start = on_capture_start
+        self.on_capture_end = on_capture_end
+        self.on_interp_method = on_interp_method
+        self.on_interp_order = on_interp_order
+        self.on_play_toggle = on_play_toggle
+        self.on_interp_t = on_interp_t
+        self.on_interp_duration = on_interp_duration
+        self._programmatic_t: float | None = 0.0
         self.coordinate_system = coordinate_system
         self.euler_order: EulerOrder = EULER_LABELS[rotation_label]
         self.em = window.theme.font_size
@@ -102,6 +147,14 @@ class ControlPanel:
         gimbal_cb.checked = show_gimbal
         gimbal_cb.set_on_checked(self.on_show_gimbal_changed)
         display.add_child(gimbal_cb)
+        local_axes_cb = gui.Checkbox("Show Local Axes")
+        local_axes_cb.checked = show_local_axes
+        local_axes_cb.set_on_checked(self.on_show_local_axes_changed)
+        display.add_child(local_axes_cb)
+        path_cb = gui.Checkbox("Show Rotation Path")
+        path_cb.checked = show_rotation_path
+        path_cb.set_on_checked(self.on_show_rotation_path_changed)
+        display.add_child(path_cb)
         self.widget.add_child(display)
 
         coords = gui.CollapsableVert("Coordinate System", sp, sm)
@@ -139,6 +192,41 @@ class ControlPanel:
             self.rotation_groups[kind] = group
             self.rotation_edits[kind] = edits
         self.widget.add_child(xf)
+
+        interp = gui.CollapsableVert("Rotation interpolation", sp, sm)
+        capture_row = gui.Horiz(0.25 * self.em, gui.Margins(0, 0, 0, 0))
+        start_btn = gui.Button("Capture Start")
+        start_btn.set_on_clicked(self.on_capture_start_clicked)
+        end_btn = gui.Button("Capture End")
+        end_btn.set_on_clicked(self.on_capture_end_clicked)
+        capture_row.add_child(start_btn)
+        capture_row.add_child(end_btn)
+        interp.add_child(capture_row)
+        self.interp_method_combo = self.add_combo(
+            interp,
+            "Method",
+            tuple(INTERP_METHOD_LABELS),
+            "Quaternion slerp",
+            self.on_interp_method_changed,
+        )
+        default_order_label = self.euler_order.upper()
+        self.interp_order_combo = self.add_combo(
+            interp,
+            "Euler order",
+            tuple(EULER_ORDER_LABELS),
+            default_order_label,
+            self.on_interp_order_changed,
+        )
+        play_row = gui.Horiz(0.25 * self.em, gui.Margins(0, 0, 0, 0))
+        self.play_button = gui.Button("Play")
+        self.play_button.set_on_clicked(self.on_play_clicked)
+        play_row.add_child(self.play_button)
+        interp.add_child(play_row)
+        self.t_slider = self.add_slider(interp, "t", 0.0, 0.0, 1.0, self.on_interp_t_changed)
+        self.duration_slider = self.add_slider(
+            interp, "Duration", 2.0, DURATION_MIN, DURATION_MAX, self.on_interp_duration_changed
+        )
+        self.widget.add_child(interp)
 
         for k, group in self.rotation_groups.items():
             group.visible = k == "euler"
@@ -180,6 +268,24 @@ class ControlPanel:
         parent.add_child(row)
         return edit
 
+    def add_slider(
+        self,
+        parent: gui.Widget,
+        label: str,
+        value: float,
+        minimum: float,
+        maximum: float,
+        on_changed: Callable[[float], None],
+    ) -> gui.Slider:
+        """Add a labeled double slider."""
+        parent.add_child(gui.Label(label))
+        slider = gui.Slider(gui.Slider.DOUBLE)
+        slider.set_limits(minimum, maximum)
+        slider.double_value = value
+        slider.set_on_value_changed(on_changed)
+        parent.add_child(slider)
+        return slider
+
     def layout(self, content: gui.Rect, context: gui.LayoutContext) -> None:
         """Position the panel in the window content rect."""
         preferred = self.widget.calc_preferred_size(context, gui.Widget.Constraints())
@@ -196,6 +302,27 @@ class ControlPanel:
         for (name, _), value in zip(fields, np.asarray(values, dtype=np.float64)):
             edits[name].set_value(float(value))
 
+    def set_interp_t(self, t: float) -> None:
+        """Write the interpolation timeline without treating it as a user scrub."""
+        self._programmatic_t = float(t)
+        self.t_slider.double_value = self._programmatic_t
+
+    def set_interp_duration(self, duration: float) -> None:
+        """Write the duration slider, clamped to the slider limits."""
+        self.duration_slider.double_value = float(np.clip(duration, DURATION_MIN, DURATION_MAX))
+
+    def set_playing(self, playing: bool) -> None:
+        """Update the Play/Pause button label."""
+        self.play_button.text = "Pause" if playing else "Play"
+
+    def interpolation_method(self) -> InterpolationMethod:
+        """Return the selected interpolation method."""
+        return INTERP_METHOD_LABELS[self.interp_method_combo.selected_text]
+
+    def interpolation_order(self) -> EulerOrder:
+        """Return the Euler order selected for Euler lerp."""
+        return EULER_ORDER_LABELS[self.interp_order_combo.selected_text]
+
     def on_show_grid_changed(self, checked: bool) -> None:
         if self.on_show_grid is not None:
             self.on_show_grid(checked)
@@ -203,6 +330,14 @@ class ControlPanel:
     def on_show_gimbal_changed(self, checked: bool) -> None:
         if self.on_show_gimbal is not None:
             self.on_show_gimbal(checked)
+
+    def on_show_local_axes_changed(self, checked: bool) -> None:
+        if self.on_show_local_axes is not None:
+            self.on_show_local_axes(checked)
+
+    def on_show_rotation_path_changed(self, checked: bool) -> None:
+        if self.on_show_rotation_path is not None:
+            self.on_show_rotation_path(checked)
 
     def on_coords_changed(self, _text: str, _index: int) -> None:
         self.coordinate_system = CoordinateSystem(
@@ -259,3 +394,36 @@ class ControlPanel:
             np.array([edits[name].double_value for name, _ in fields], dtype=np.float64),
             order,
         )
+
+    def on_capture_start_clicked(self) -> None:
+        if self.on_capture_start is not None:
+            self.on_capture_start()
+
+    def on_capture_end_clicked(self) -> None:
+        if self.on_capture_end is not None:
+            self.on_capture_end()
+
+    def on_interp_method_changed(self, _text: str, _index: int) -> None:
+        if self.on_interp_method is not None:
+            self.on_interp_method(self.interpolation_method())
+
+    def on_interp_order_changed(self, _text: str, _index: int) -> None:
+        if self.on_interp_order is not None:
+            self.on_interp_order(self.interpolation_order())
+
+    def on_play_clicked(self) -> None:
+        if self.on_play_toggle is not None:
+            self.on_play_toggle()
+
+    def on_interp_t_changed(self, value: float) -> None:
+        value = float(value)
+        # Open3D delivers slider callbacks after programmatic writes, often
+        # coalesced to the latest value. Those echoes are not user scrubs.
+        if self._programmatic_t is not None and abs(value - self._programmatic_t) <= 1e-5:
+            return
+        if self.on_interp_t is not None:
+            self.on_interp_t(value)
+
+    def on_interp_duration_changed(self, value: float) -> None:
+        if self.on_interp_duration is not None:
+            self.on_interp_duration(float(value))
