@@ -368,6 +368,58 @@ class Quaternion:
         q = euler.to_quaternion()
         return cls(q.q, dtype=dtype)
 
+    @classmethod
+    def from_matrix(
+        cls,
+        matrix: np.ndarray,
+        dtype: np.dtype = np.float64,
+    ) -> Quaternion:
+        """
+        Convert a rotation matrix to a unit quaternion (Shepperd's method).
+
+        Parameters
+        ----------
+        matrix :
+            3x3 rotation matrix.
+        dtype :
+            Data type for the quaternion array.
+        """
+        R = np.asarray(matrix, dtype=dtype)
+        if R.shape != (3, 3):
+            raise ValueError("matrix must be 3x3")
+
+        r00, r01, r02 = R[0]
+        r10, r11, r12 = R[1]
+        r20, r21, r22 = R[2]
+        trace = float(r00 + r11 + r22)
+
+        if trace > 0.0:
+            s = 0.5 / np.sqrt(trace + 1.0)
+            w = 0.25 / s
+            x = (r21 - r12) * s
+            y = (r02 - r20) * s
+            z = (r10 - r01) * s
+        elif r00 > r11 and r00 > r22:
+            s = 2.0 * np.sqrt(max(1.0 + r00 - r11 - r22, 0.0))
+            w = (r21 - r12) / s
+            x = 0.25 * s
+            y = (r01 + r10) / s
+            z = (r02 + r20) / s
+        elif r11 > r22:
+            s = 2.0 * np.sqrt(max(1.0 + r11 - r00 - r22, 0.0))
+            w = (r02 - r20) / s
+            x = (r01 + r10) / s
+            y = 0.25 * s
+            z = (r12 + r21) / s
+        else:
+            s = 2.0 * np.sqrt(max(1.0 + r22 - r00 - r11, 0.0))
+            w = (r10 - r01) / s
+            x = (r02 + r20) / s
+            y = (r12 + r21) / s
+            z = 0.25 * s
+
+        return cls([w, x, y, z], dtype=dtype)
+
     def __repr__(self) -> str:
         w, x, y, z = self.q
         return f"Quaternion([{w}, {x}, {y}, {z}])"
