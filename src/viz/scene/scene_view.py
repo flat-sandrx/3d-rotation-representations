@@ -7,13 +7,16 @@ import open3d as o3d
 import open3d.visualization.gui as gui
 import open3d.visualization.rendering as rendering
 
-from core.interpolation import InterpolationMethod
 from core.rotations import AxisAngle, EulerAngle, EulerOrder, Quaternion, RotationKind
 from viz.assets.model import default_model
 from viz.coordinates import Z_UP, CoordinateSystem
 from viz.scene.axes_overlay import AxesOverlay
 from viz.scene.camera_controls import CameraControls
-from viz.scene.gimbal import EulerGimbal
+from viz.scene.gimbal import (
+    RotationGimbal,
+    gimbal_inner_radius_for_aabb,
+    gimbal_tube_radius,
+)
 from viz.scene.rotation_path import PATH_NAME, path_material, rotation_path_lineset
 
 GRID_NAME = "grid"
@@ -111,10 +114,6 @@ class SceneView:
         self.local_axes_visible = True
         self.rotation_path_visible = True
         self._path_orientations: list[Quaternion] | None = None
-        self._path_method: InterpolationMethod = "slerp"
-        self._path_euler_order: EulerOrder = "xyz"
-        self._path_start: Quaternion | None = None
-        self._path_end: Quaternion | None = None
         self.coordinate_system = coordinate_system
         self.axis_size = axis_size
         self.translation = np.zeros(3, dtype=np.float64)
@@ -133,8 +132,14 @@ class SceneView:
         local_axes_material.shader = "defaultUnlit"
         self.widget.scene.add_geometry(LOCAL_AXES_NAME, local_axes, local_axes_material)
 
-        self.gimbal = EulerGimbal(radius=1.55 * axis_size)
+        bounds = model.get_axis_aligned_bounding_box()
+        inner_radius = gimbal_inner_radius_for_aabb(bounds)
+        self.gimbal = RotationGimbal(
+            radius=inner_radius,
+            tube=gimbal_tube_radius(inner_radius),
+        )
         self.gimbal.add_to_scene(self.widget.scene)
+        self.gimbal.set_kind(self.widget.scene, self.rotation_kind)
         self.apply_model_transform()
 
         self.grid_material = rendering.MaterialRecord()
@@ -146,7 +151,6 @@ class SceneView:
         self.axes_overlay = AxesOverlay(renderer)
         self.axes_overlay.apply_scale(self.coordinate_system)
 
-        bounds = model.get_axis_aligned_bounding_box()
         center = bounds.get_center()
         self.widget.setup_camera(60.0, bounds, center)
         extent = bounds.get_extent()
@@ -204,15 +208,7 @@ class SceneView:
         if self.scene.has_geometry(PATH_NAME):
             self.scene.show_geometry(PATH_NAME, visible)
 
-    def set_rotation_path(
-        self,
-        orientations: list[Quaternion] | None,
-        *,
-        method: InterpolationMethod = "slerp",
-        euler_order: EulerOrder = "xyz",
-        start: Quaternion | None = None,
-        end: Quaternion | None = None,
-    ) -> None:
+    def set_rotation_path(self, orientations: list[Quaternion] | None) -> None:
         """
         Rebuild the interpolation path from clip samples.
 
@@ -220,18 +216,8 @@ class SceneView:
         ----------
         orientations :
             Samples from start to end, or None to clear the path.
-        method :
-            Active interpolation method. Euler lerp uses nested gimbal stages.
-        euler_order :
-            Apply-order for Euler lerp, matching the interpolation gimbal order.
-        start, end :
-            Clip endpoints, required for Euler lerp stage traces.
         """
         self._path_orientations = None if orientations is None else list(orientations)
-        self._path_method = method
-        self._path_euler_order = euler_order
-        self._path_start = start
-        self._path_end = end
         self.rebuild_rotation_path()
 
     def rebuild_rotation_path(self) -> None:
@@ -240,17 +226,10 @@ class SceneView:
             self.scene.remove_geometry(PATH_NAME)
         if self._path_orientations is None or len(self._path_orientations) < 2:
             return
-        if self._path_start is None or self._path_end is None:
-            return
         path = rotation_path_lineset(
-            method=self._path_method,
-            orientations=self._path_orientations,
-            start=self._path_start,
-            end=self._path_end,
-            euler_order=self._path_euler_order,
-            translation=self.translation,
-            axis_radius=PATH_SAMPLES_RADIUS_SCALE * self.axis_size,
-            gimbal_radii=self.gimbal.radii,
+            self._path_orientations,
+            self.translation,
+            PATH_SAMPLES_RADIUS_SCALE * self.axis_size,
         )
         self.scene.add_geometry(PATH_NAME, path, self.path_material)
         self.scene.show_geometry(PATH_NAME, self.rotation_path_visible)
@@ -272,9 +251,34 @@ class SceneView:
         self._axes_overlay_key = None
         self.update_axes_overlay()
 
+    def safe_rotation_values(self, kind: RotationKind, values: np.ndarray) -> np.ndarray:
+        """
+        Return a finite parameter vector that the rotation constructors accept.
+
+        Degenerate axis-angle axes fall back to +Z. A zero or non-finite
+        quaternion falls back to identity.
+        """
+        values = np.asarray(values, dtype=np.float64).reshape(-1)
+        if kind == "euler":
+            if values.shape != (3,) or not np.isfinite(values).all():
+                return np.zeros(3, dtype=np.float64)
+            return values
+        if kind == "axis-angle":
+            if values.shape != (4,) or not np.isfinite(values).all():
+                return np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64)
+            safe = values.copy()
+            if float(np.linalg.norm(safe[:3])) < 1e-12:
+                safe[:3] = (0.0, 0.0, 1.0)
+            return safe
+        if values.shape != (4,) or not np.isfinite(values).all():
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        if float(np.linalg.norm(values)) < 1e-12:
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        return values
+
     def current_rotation(self) -> EulerAngle | AxisAngle | Quaternion:
         """Return the active rotation as a Rotations object."""
-        values = self.rotation_values
+        values = self.safe_rotation_values(self.rotation_kind, self.rotation_values)
         if self.rotation_kind == "euler":
             return EulerAngle(values, order=self.euler_order, degrees=True)
         if self.rotation_kind == "axis-angle":
@@ -307,23 +311,42 @@ class SceneView:
         q = current if isinstance(current, Quaternion) else current.to_quaternion()
         return q.to_euler(self.euler_order).angles
 
+    def gimbal_axis(self) -> np.ndarray:
+        """
+        Axis used by the axis-angle / quaternion gimbal.
+
+        Axis-Angle mode uses the edited axis so the ring follows Ax/Ay/Az
+        even at 0 degrees. Quaternion mode uses the equivalent axis-angle
+        axis, with +Z as the identity fallback.
+        """
+        if self.rotation_kind == "axis-angle":
+            axis = self.safe_rotation_values("axis-angle", self.rotation_values)[:3]
+            return axis
+        current = self.current_rotation()
+        quaternion = current if isinstance(current, Quaternion) else current.to_quaternion()
+        return np.asarray(quaternion.to_axis_angle().axis, dtype=np.float64)
+
     def apply_gimbal_transform(self) -> None:
-        """Pose the nested Euler rings from the current orientation."""
+        """Pose the gimbal that matches the active rotation mode."""
+        self.gimbal.set_kind(self.scene, self.rotation_kind)
         if not self.gimbal.visible:
             return
-        self.gimbal.update(
-            self.scene,
-            self.euler_angles_radians(),
-            self.euler_order,
-            self.translation,
-        )
+        if self.rotation_kind == "euler":
+            self.gimbal.update_euler(
+                self.scene,
+                self.euler_angles_radians(),
+                self.euler_order,
+                self.translation,
+            )
+            return
+        self.gimbal.update_axis(self.scene, self.gimbal_axis(), self.translation)
 
     def set_gimbal_visible(self, visible: bool) -> None:
         """
         Parameters
         ----------
         visible :
-            If True, show the Euler gimbal rings; otherwise hide them.
+            If True, show the gimbal for the active rotation mode; otherwise hide it.
         """
         self.gimbal.set_visible(self.scene, visible)
         if visible:
@@ -358,7 +381,8 @@ class SceneView:
         """
         self.rotation_kind = kind
         self.euler_order = order
-        self.rotation_values = np.asarray(values, dtype=np.float64)
+        self.rotation_values = self.safe_rotation_values(kind, values)
+        self.gimbal.set_kind(self.scene, kind)
         self.apply_model_transform()
 
     def convert_rotation(self, kind: RotationKind, order: EulerOrder) -> np.ndarray:

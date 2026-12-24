@@ -64,12 +64,11 @@ class App:
             on_capture_start=self.on_capture_start,
             on_capture_end=self.on_capture_end,
             on_interp_method=self.on_interp_method,
-            on_interp_order=self.on_interp_order,
             on_play_toggle=self.on_play_toggle,
             on_interp_t=self.on_interp_t,
             on_interp_duration=self.on_interp_duration,
         )
-        self.player.set_euler_order(self.panel.interpolation_order())
+        self.player.set_euler_order(self.panel.selected_rotation()[1])
         self.player.set_method(self.panel.interpolation_method())
 
         self.window.add_child(self.scene_view.widget)
@@ -147,11 +146,16 @@ class App:
         """Update model rotation from the selected representation."""
         self.pause_playback()
         self.scene_view.set_rotation(kind, values, order)
+        self.panel.set_rotation_values(kind, self.scene_view.rotation_values)
 
     def on_rotation_mode(self, kind: RotationKind, order: EulerOrder) -> np.ndarray:
         """Convert the current orientation into the newly selected mode."""
         self.pause_playback()
-        return self.scene_view.convert_rotation(kind, order)
+        self.player.set_euler_order(order)
+        values = self.scene_view.convert_rotation(kind, order)
+        if kind == "euler":
+            self.resample_clip()
+        return values
 
     def current_quaternion(self) -> Quaternion:
         """Current scene orientation as a quaternion."""
@@ -185,15 +189,9 @@ class App:
             self.panel.set_interp_t(self.player.t)
 
     def refresh_rotation_path(self) -> None:
-        """Rebuild clip traces from the current interpolation method and order."""
+        """Rebuild clip traces from the current interpolation samples."""
         if self.player.ready:
-            self.scene_view.set_rotation_path(
-                self.player.sample_orientations(),
-                method=self.player.method,
-                euler_order=self.player.euler_order,
-                start=self.player.start,
-                end=self.player.end,
-            )
+            self.scene_view.set_rotation_path(self.player.sample_orientations())
         else:
             self.scene_view.set_rotation_path(None)
 
@@ -228,13 +226,9 @@ class App:
             self.refresh_rotation_path()
 
     def on_interp_method(self, method: InterpolationMethod) -> None:
-        """Switch Euler lerp / quaternion slerp and re-sample the clip."""
+        """Switch Euler, axis-angle, or quaternion interpolation and re-sample the clip."""
         self.player.set_method(method)
-        self.resample_clip()
-
-    def on_interp_order(self, order: EulerOrder) -> None:
-        """Update the Euler lerp order and re-sample the clip."""
-        self.player.set_euler_order(order)
+        self.player.set_euler_order(self.panel.interpolation_order())
         self.resample_clip()
 
     def on_play_toggle(self) -> None:

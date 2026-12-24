@@ -9,13 +9,14 @@ import numpy as np
 
 from core.rotations import AxisAngle, EulerAngle, EulerOrder, Quaternion
 
-InterpolationMethod = Literal["euler", "slerp"]
+InterpolationMethod = Literal["euler", "axis-angle", "slerp"]
 RotationLike = EulerAngle | AxisAngle | Quaternion
 
 OMEGA_DEG_PER_SEC = 90.0
 MIN_DURATION = 0.5
 MAX_DURATION = 8.0
 _PARALLEL_DOT = 0.9995
+_AXIS_ANGLE_EPS = 1e-12
 
 
 def as_quaternion(rotation: RotationLike) -> Quaternion:
@@ -116,6 +117,38 @@ def lerp_euler(
     return EulerAngle(angles, order=order).to_quaternion()
 
 
+def lerp_axis_angle(start: RotationLike, end: RotationLike, t: float) -> Quaternion:
+    """
+    Linear interpolation of axis-angle rotation vectors.
+
+    Endpoints are extracted as canonical axis-angle in [0, π] and interpolated
+    as ω = θ n. Near-zero results use the identity orientation.
+
+    Parameters
+    ----------
+    start, end :
+        Endpoint orientations.
+    t :
+        Blend in [0, 1].
+    """
+    t = float(np.clip(t, 0.0, 1.0))
+    q0 = as_quaternion(start)
+    q1 = as_quaternion(end)
+    if float(q0.q[0]) < 0.0:
+        q0 = Quaternion(-q0.q, dtype=q0.q.dtype, normalize=False)
+    if float(q1.q[0]) < 0.0:
+        q1 = Quaternion(-q1.q, dtype=q1.q.dtype, normalize=False)
+    aa0 = q0.to_axis_angle()
+    aa1 = q1.to_axis_angle()
+    omega0 = np.asarray(aa0.axis, dtype=np.float64) * float(aa0.angle)
+    omega1 = np.asarray(aa1.axis, dtype=np.float64) * float(aa1.angle)
+    omega = (1.0 - t) * omega0 + t * omega1
+    angle = float(np.linalg.norm(omega))
+    if angle < _AXIS_ANGLE_EPS:
+        return Quaternion([1.0, 0.0, 0.0, 0.0])
+    return AxisAngle(omega / angle, angle).to_quaternion()
+
+
 class RotationPlayer:
     """Play an orientation clip from a captured start pose to an end pose."""
 
@@ -131,7 +164,7 @@ class RotationPlayer:
         self.t = 0.0
         self.duration = MIN_DURATION
         self.playing = False
-        self.method: InterpolationMethod = "slerp"
+        self.method: InterpolationMethod = "euler"
         self.euler_order = euler_order
         self._play_started_at: float | None = None
         self._t_at_play_start = 0.0
@@ -166,7 +199,7 @@ class RotationPlayer:
         Parameters
         ----------
         method :
-            "euler" or "slerp".
+            "euler", "axis-angle", or "slerp".
         """
         self.method = method
 
@@ -270,13 +303,10 @@ class RotationPlayer:
         """
         if self.start is None or self.end is None:
             raise RuntimeError("start and end must be captured")
-        t = float(np.clip(t, 0.0, 1.0))
-        if t <= 0.0:
-            return Quaternion(self.start.q)
-        if t >= 1.0:
-            return Quaternion(self.end.q)
         if self.method == "euler":
             return lerp_euler(self.start, self.end, t, self.euler_order)
+        if self.method == "axis-angle":
+            return lerp_axis_angle(self.start, self.end, t)
         return slerp(self.start, self.end, t)
 
     def sample_orientations(self, count: int = 97) -> list[Quaternion]:

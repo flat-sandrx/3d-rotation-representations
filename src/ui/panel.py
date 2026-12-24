@@ -21,7 +21,6 @@ OnNeedsLayout = Callable[[], None]
 OnVoid = Callable[[], None]
 OnFloat = Callable[[float], None]
 OnInterpMethod = Callable[[InterpolationMethod], None]
-OnInterpOrder = Callable[[EulerOrder], None]
 
 EULER_LABELS: dict[str, EulerOrder] = {
     f"Euler {o.upper()}": o for o in get_args(EulerOrder)
@@ -33,10 +32,15 @@ ROTATION_FIELDS = {
     "quaternion": (("W", 1.0), ("X", 0.0), ("Y", 0.0), ("Z", 0.0)),
 }
 INTERP_METHOD_LABELS: dict[str, InterpolationMethod] = {
-    "Quaternion slerp": "slerp",
     "Euler lerp": "euler",
+    "Axis-angle lerp": "axis-angle",
+    "Quaternion slerp": "slerp",
 }
-EULER_ORDER_LABELS: dict[str, EulerOrder] = {o.upper(): o for o in get_args(EulerOrder)}
+INTERP_METHOD_BY_KIND: dict[RotationKind, str] = {
+    "euler": "Euler lerp",
+    "axis-angle": "Axis-angle lerp",
+    "quaternion": "Quaternion slerp",
+}
 DURATION_MIN = 0.25
 DURATION_MAX = 12.0
 
@@ -67,7 +71,6 @@ class ControlPanel:
         on_capture_start: OnVoid | None = None,
         on_capture_end: OnVoid | None = None,
         on_interp_method: OnInterpMethod | None = None,
-        on_interp_order: OnInterpOrder | None = None,
         on_play_toggle: OnVoid | None = None,
         on_interp_t: OnFloat | None = None,
         on_interp_duration: OnFloat | None = None,
@@ -100,8 +103,8 @@ class ControlPanel:
             Called when panel preferred size may change.
         on_capture_start, on_capture_end :
             Snapshot the current orientation as an interpolation endpoint.
-        on_interp_method, on_interp_order :
-            Interpolation method and Euler-order callbacks.
+        on_interp_method :
+            Interpolation method callback.
         on_play_toggle :
             Play or pause the current interpolation clip.
         on_interp_t, on_interp_duration :
@@ -119,13 +122,14 @@ class ControlPanel:
         self.on_capture_start = on_capture_start
         self.on_capture_end = on_capture_end
         self.on_interp_method = on_interp_method
-        self.on_interp_order = on_interp_order
         self.on_play_toggle = on_play_toggle
         self.on_interp_t = on_interp_t
         self.on_interp_duration = on_interp_duration
         self._programmatic_t: float | None = 0.0
         self.coordinate_system = coordinate_system
-        self.euler_order: EulerOrder = EULER_LABELS[rotation_label]
+        self.euler_order: EulerOrder = (
+            EULER_LABELS[rotation_label] if rotation_label in EULER_LABELS else "xyz"
+        )
         self.em = window.theme.font_size
 
         margins = gui.Margins(0.6 * self.em, 0.6 * self.em, 0.6 * self.em, 0.6 * self.em)
@@ -206,16 +210,8 @@ class ControlPanel:
             interp,
             "Method",
             tuple(INTERP_METHOD_LABELS),
-            "Quaternion slerp",
+            self.method_label_for_rotation(rotation_label),
             self.on_interp_method_changed,
-        )
-        default_order_label = self.euler_order.upper()
-        self.interp_order_combo = self.add_combo(
-            interp,
-            "Euler order",
-            tuple(EULER_ORDER_LABELS),
-            default_order_label,
-            self.on_interp_order_changed,
         )
         play_row = gui.Horiz(0.25 * self.em, gui.Margins(0, 0, 0, 0))
         self.play_button = gui.Button("Play")
@@ -228,8 +224,9 @@ class ControlPanel:
         )
         self.widget.add_child(interp)
 
+        initial_kind, _ = self.selected_rotation()
         for k, group in self.rotation_groups.items():
-            group.visible = k == "euler"
+            group.visible = k == initial_kind
 
     def add_combo(
         self,
@@ -320,8 +317,29 @@ class ControlPanel:
         return INTERP_METHOD_LABELS[self.interp_method_combo.selected_text]
 
     def interpolation_order(self) -> EulerOrder:
-        """Return the Euler order selected for Euler lerp."""
-        return EULER_ORDER_LABELS[self.interp_order_combo.selected_text]
+        """Return the Euler order from the current Mode selection."""
+        _, order = self.selected_rotation()
+        return order
+
+    def method_label_for_rotation(self, rotation_label: str) -> str:
+        """Return the interpolation method label paired with a Mode label."""
+        if rotation_label in EULER_LABELS:
+            return INTERP_METHOD_BY_KIND["euler"]
+        if rotation_label == "Axis-Angle":
+            return INTERP_METHOD_BY_KIND["axis-angle"]
+        return INTERP_METHOD_BY_KIND["quaternion"]
+
+    def mode_label_for_method(self, method: InterpolationMethod) -> str:
+        """Return the Mode label paired with an interpolation method."""
+        if method == "euler":
+            return f"Euler {self.euler_order.upper()}"
+        if method == "axis-angle":
+            return "Axis-Angle"
+        return "Quaternion"
+
+    def set_combo_text(self, combo: gui.Combobox, options: Sequence[str], text: str) -> None:
+        """Select a combobox item without relying on a selection callback."""
+        combo.selected_index = list(options).index(text)
 
     def on_show_grid_changed(self, checked: bool) -> None:
         if self.on_show_grid is not None:
@@ -366,7 +384,8 @@ class ControlPanel:
             return "axis-angle", self.euler_order
         return "quaternion", self.euler_order
 
-    def on_rotation_mode_changed(self, _text: str, _index: int) -> None:
+    def apply_mode_selection(self) -> None:
+        """Show the fields for the current Mode and convert the orientation."""
         kind, order = self.selected_rotation()
         for k, group in self.rotation_groups.items():
             group.visible = k == kind
@@ -382,6 +401,30 @@ class ControlPanel:
                 np.array([edits[name].double_value for name, _ in fields], dtype=np.float64),
                 order,
             )
+
+    def sync_interp_from_mode(self) -> None:
+        """Match Method to the current Mode."""
+        kind, _order = self.selected_rotation()
+        method_label = INTERP_METHOD_BY_KIND[kind]
+        if self.interp_method_combo.selected_text == method_label:
+            return
+        self.set_combo_text(
+            self.interp_method_combo, tuple(INTERP_METHOD_LABELS), method_label
+        )
+        if self.on_interp_method is not None:
+            self.on_interp_method(self.interpolation_method())
+
+    def sync_mode_from_method(self) -> None:
+        """Match Mode to the current interpolation method."""
+        label = self.mode_label_for_method(self.interpolation_method())
+        if self.rotation_combo.selected_text == label:
+            return
+        self.set_combo_text(self.rotation_combo, ROTATION_LABELS, label)
+        self.apply_mode_selection()
+
+    def on_rotation_mode_changed(self, _text: str, _index: int) -> None:
+        self.apply_mode_selection()
+        self.sync_interp_from_mode()
 
     def on_rotation_value_changed(self, _value: float) -> None:
         if self.on_rotation is None:
@@ -404,12 +447,9 @@ class ControlPanel:
             self.on_capture_end()
 
     def on_interp_method_changed(self, _text: str, _index: int) -> None:
+        self.sync_mode_from_method()
         if self.on_interp_method is not None:
             self.on_interp_method(self.interpolation_method())
-
-    def on_interp_order_changed(self, _text: str, _index: int) -> None:
-        if self.on_interp_order is not None:
-            self.on_interp_order(self.interpolation_order())
 
     def on_play_clicked(self) -> None:
         if self.on_play_toggle is not None:
